@@ -120,6 +120,11 @@ output "chronicle_tool_policies" {
   }
 }
 
+output "a2a_discovery_mode" {
+  description = "Specialist A2A peer discovery mode configured on `soc_orchestrator` (`agent_registry` with static URL fallback, or `static_urls`)."
+  value       = var.enable_dynamic_agent_registry_discovery ? "agent_registry" : "static_urls"
+}
+
 output "a2a_edges" {
   description = "Permitted A2A edges (`soc_orchestrator -> <specialist>`)."
   value = local.a2a_policies_enabled ? merge(

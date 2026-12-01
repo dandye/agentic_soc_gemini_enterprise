@@ -314,6 +314,12 @@ variable "enable_agent_registry_policies" {
   default     = true
 }
 
+variable "enable_dynamic_agent_registry_discovery" {
+  description = "Whether `soc_orchestrator` resolves specialist A2A peers dynamically at runtime via ADK `AgentRegistry` (`list_agents` by display name), falling back to static `*_URL` environment variables when unreachable or disabled."
+  type        = bool
+  default     = true
+}
+
 variable "agent_registry_filters" {
   description = "Optional per-agent filter overrides for `data.google_agent_registry_agent` lookups."
   type        = map(string)

@@ -1307,6 +1307,37 @@ governance-lint:
     shellcheck --severity=warning scripts/governance/*.sh scripts/governance/tests/*.sh
     terraform -chdir=terraform fmt -check -recursive
 
+# Run ADK delegation rubric evaluation for the governed SOC Orchestrator (mode: stub | live)
+governance-eval mode="stub":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    RAW={{ quote(mode) }}
+    GOVERNED_EVAL_MODE="${RAW#mode=}"
+    export GOVERNED_EVAL_MODE
+    export GOOGLE_GENAI_USE_VERTEXAI="${GOOGLE_GENAI_USE_VERTEXAI:-TRUE}"
+    export GOOGLE_CLOUD_LOCATION="${GOOGLE_CLOUD_LOCATION:-global}"
+    if [ -z "${GOOGLE_CLOUD_PROJECT:-}" ] && command -v gcloud >/dev/null 2>&1; then
+        GOOGLE_CLOUD_PROJECT="$(gcloud config get-value project 2>/dev/null || true)"
+        export GOOGLE_CLOUD_PROJECT
+    fi
+    if [ "$GOVERNED_EVAL_MODE" = "live" ]; then
+        export ENABLE_AGENT_REGISTRY_DISCOVERY="${ENABLE_AGENT_REGISTRY_DISCOVERY:-true}"
+        export AGENT_REGISTRY_PROJECT_ID="${AGENT_REGISTRY_PROJECT_ID:-${GOOGLE_CLOUD_PROJECT:-}}"
+        export AGENT_REGISTRY_LOCATION="${AGENT_REGISTRY_LOCATION:-us-central1}"
+    fi
+    if ! printf '%s\n' 'import rouge_score' | {{ python }} >/dev/null 2>&1; then
+        echo 'Missing ADK evaluation extras (e.g. rouge_score). Install with: pip install "google-adk[eval]==2.13.0"' >&2
+        exit 1
+    fi
+    EVAL_AGENT_DIR="governed_agents/evals/soc_orchestrator_eval"
+    EVAL_SET_PATH="governed_agents/evals/soc_orchestrator.evalset.json"
+    EVAL_CONFIG_PATH="governed_agents/evals/test_config.json"
+    {{ python }} -m google.adk.cli eval \
+        "$EVAL_AGENT_DIR" \
+        "$EVAL_SET_PATH" \
+        --config_file_path="$EVAL_CONFIG_PATH" \
+        --print_detailed_results
+
 # Show whether the Gemini Enterprise app is bound to the egress Agent Gateway and whether the governed orchestrator is published (derives GE_* from terraform output unless overridden)
 governance-ge-status:
     #!/usr/bin/env bash

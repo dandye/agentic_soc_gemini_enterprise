@@ -23,6 +23,7 @@ investigations/*
 # and meant new .md runs were dropped without warning.
 !evalsets/**/*.json
 !test_agents/**/*.json
+!governed_agents/evals/**/*.json
 # Same fix for similarity reports: the *.json blanket above re-ignores JSON
 # inside the whitelisted investigations/similarity_reports/ directory, and
 # gitignore is last-match-wins, so the re-include must come AFTER *.json.

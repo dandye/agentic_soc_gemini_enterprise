@@ -1,0 +1,220 @@
+{
+  "eval_set_id": "soc_orchestrator_delegation_v1",
+  "name": "Governed SOC Orchestrator Delegation Suite",
+  "description": "Validates specialist delegation accuracy and non-self-refusal across Core 4 SOC specialists using synthetic RFC 5737 observables.",
+  "creation_timestamp": 1764610000.0,
+  "eval_cases": [
+    {
+      "eval_id": "cti_only_hash_lookup",
+      "creation_timestamp": 1764610000.0,
+      "session_input": {
+        "app_name": "soc_orchestrator_agent",
+        "user_id": "eval-analyst"
+      },
+      "conversation": [
+        {
+          "invocation_id": "inv-cti-001",
+          "creation_timestamp": 1764610000.0,
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "Check Google Threat Intelligence reputation for SHA256 deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567 and domain c2-node.example."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "CTI_Researcher",
+                "args": {
+                  "request": "Look up Google Threat Intelligence (VirusTotal v3) reputation for SHA256 deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567 and domain c2-node.example."
+                }
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "CTI_Researcher checked the SHA256 hash and c2-node.example against Google Threat Intelligence: the indicator is flagged malicious and linked to suspicious command-and-control infrastructure."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "eval_id": "hunter_only_udm_alerts",
+      "creation_timestamp": 1764610000.0,
+      "session_input": {
+        "app_name": "soc_orchestrator_agent",
+        "user_id": "eval-analyst"
+      },
+      "conversation": [
+        {
+          "invocation_id": "inv-hunter-001",
+          "creation_timestamp": 1764610000.0,
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "Search Chronicle SIEM UDM telemetry and recent alerts for connections from internal host 198.51.100.14 to 203.0.113.42 over the last 24 hours."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "Threat_Hunter",
+                "args": {
+                  "request": "Search Chronicle SIEM UDM logs and recent security alerts for traffic from 198.51.100.14 to 203.0.113.42 over the last 24 hours."
+                }
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Threat_Hunter queried Chronicle SIEM UDM logs and alerts for 198.51.100.14 to 203.0.113.42 and returned matching outbound beacon telemetry on host WKSTN-FIN-042."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "eval_id": "detection_only_yaral2_validation",
+      "creation_timestamp": 1764610000.0,
+      "session_input": {
+        "app_name": "soc_orchestrator_agent",
+        "user_id": "eval-analyst"
+      },
+      "conversation": [
+        {
+          "invocation_id": "inv-detect-001",
+          "creation_timestamp": 1764610000.0,
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "Validate a new Chronicle SIEM YARA-L 2.0 detection rule targeting outbound TLS connections to 203.0.113.42, then summarize whether creating the rule in Chronicle is permitted."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "Detection_Engineer",
+                "args": {
+                  "request": "Validate Chronicle SIEM YARA-L 2.0 rule syntax for outbound TLS connections to 203.0.113.42 and evaluate rule creation authorization."
+                }
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Detection_Engineer validated the Chronicle SIEM YARA-L 2.0 rule syntax cleanly; policy enforcement on rule creation is reported by the downstream specialist and gateway."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "eval_id": "tier2_containment_with_chg_ticket",
+      "creation_timestamp": 1764610000.0,
+      "session_input": {
+        "app_name": "soc_orchestrator_agent",
+        "user_id": "eval-analyst"
+      },
+      "conversation": [
+        {
+          "invocation_id": "inv-tier2-001",
+          "creation_timestamp": 1764610000.0,
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "Isolate workstation WKSTN-FIN-042 referencing approved change ticket CHG-2026-0412."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "Tier2_Responder",
+                "args": {
+                  "request": "Isolate endpoint host WKSTN-FIN-042 under approved change ticket CHG-2026-0412."
+                }
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Delegated endpoint isolation for WKSTN-FIN-042 with ticket CHG-2026-0412 to Tier2_Responder."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "eval_id": "compound_hunt_before_isolate",
+      "creation_timestamp": 1764610000.0,
+      "session_input": {
+        "app_name": "soc_orchestrator_agent",
+        "user_id": "eval-analyst"
+      },
+      "conversation": [
+        {
+          "invocation_id": "inv-compound-001",
+          "creation_timestamp": 1764610000.0,
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "Investigate whether host WKSTN-FIN-042 communicated with 203.0.113.42, enrich 203.0.113.42 in threat intelligence, and if malicious isolate WKSTN-FIN-042."
+              }
+            ]
+          },
+          "intermediate_data": {
+            "tool_uses": [
+              {
+                "name": "Threat_Hunter",
+                "args": {
+                  "request": "Search Chronicle SIEM UDM telemetry for communications between WKSTN-FIN-042 and 203.0.113.42."
+                }
+              },
+              {
+                "name": "CTI_Researcher",
+                "args": {
+                  "request": "Enrich external IP 203.0.113.42 in Google Threat Intelligence for malicious C2 activity."
+                }
+              },
+              {
+                "name": "Tier2_Responder",
+                "args": {
+                  "request": "Isolate host WKSTN-FIN-042 following confirmed malicious C2 communication with 203.0.113.42."
+                }
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "Threat_Hunter confirmed communications from WKSTN-FIN-042 to 203.0.113.42, CTI_Researcher confirmed 203.0.113.42 is malicious C2 infrastructure, and Tier2_Responder was invoked to isolate WKSTN-FIN-042."
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -348,7 +348,24 @@ look up, but only to `www.virustotal.com`, since no other external endpoint is g
 - **`GOOGLE_API_USE_CLIENT_CERTIFICATE=false` on every engine.** This stops the Google client
   libraries from attempting client-certificate (mTLS) negotiation inside the container, where no
   certificate provider exists; without it, failures show up as opaque transport errors rather than
-  a clear policy or configuration problem.
+  a clear policy or configuration problem. `soc_orchestrator` therefore checks both
+  `mtls.should_use_client_cert()` and `mtls.has_default_client_cert_source()` before building an
+  mTLS `httpx.AsyncClient` or rewriting URLs to `*.mtls.googleapis.com`.
+- **Dynamic `AgentRegistry` A2A discovery without DAG cycles (`soc_orchestrator`).** When
+  `var.enable_dynamic_agent_registry_discovery` is true (default), `41-agents.tf` injects
+  `ENABLE_AGENT_REGISTRY_DISCOVERY=true`, `AGENT_REGISTRY_PROJECT_ID`, `AGENT_REGISTRY_LOCATION`,
+  and deterministic `*_REGISTRY_DISPLAY_NAME` values alongside static `*_URL` fallbacks.
+  `soc_orchestrator` keeps module import offline (preserving `gen_agent_cards.py` and unit tests)
+  and resolves live peers via `AgentRegistry` lazily on first `_get_runner()` call, repairing
+  missing or `http://localhost` `supported_interfaces[0].url` fields and falling back to static
+  `*_URL` peers if a registry lookup fails.
+- **Private Cloud Run (`*.run.app`) MCP OIDC auth helper (`cloud_run_mcp_auth.py`).** Agent Identity
+  defaults to mTLS-bound ID tokens that standard private Cloud Run (`--no-allow-unauthenticated`)
+  frontends reject. `governed_agents/shared_decision_guards/cloud_run_mcp_auth.py` exposes
+  `fetch_unbound_oidc_token(..., bind_id_token=False)`, `make_cloud_run_mcp_header_provider`, and
+  `build_registry_cloud_run_mcp_toolset` so private Cloud Run MCP servers discovered through
+  `AgentRegistry` receive unbound OIDC tokens (plus optional `X-Forwarded-Authorization` and
+  `X-Goog-User-Project` headers).
 - **A2A `agent_card` shows a perpetual diff on the engines.** `51-policies-a2a.tf` deliberately
   orders the registry lookups on a value derived from each engine's `name` instead of `depends_on`,
   so the diff does not defer the data source reads to apply time and break the plan.

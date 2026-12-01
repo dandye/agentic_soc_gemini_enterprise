@@ -25,8 +25,11 @@ import json
 import logging
 import os
 import re
+import ssl
+import tempfile
 import threading
 from collections.abc import AsyncGenerator, AsyncIterator, Generator, Iterator
+from dataclasses import dataclass
 from typing import Any
 
 import anyio.to_thread
@@ -34,12 +37,6 @@ import httpx
 from a2a.client.errors import A2AClientError
 from a2a.types import AgentCapabilities, AgentCard, AgentInterface, AgentSkill
 from a2a.utils.constants import PROTOCOL_VERSION_CURRENT, TransportProtocol
-from decision_client import (
-    aevaluate_decisions,
-    choice_question,
-    noul_question,
-    score_question,
-)
 from google.adk.a2a.executor.a2a_agent_executor import A2aAgentExecutor
 from google.adk.agents import LlmAgent
 from google.adk.agents.callback_context import CallbackContext
@@ -58,6 +55,22 @@ from google.genai import types
 from vertexai.agent_engines.templates.a2a import A2aAgent, create_agent_card
 
 
+try:
+    from decision_client import (
+        aevaluate_decisions,
+        choice_question,
+        noul_question,
+        score_question,
+    )
+except ImportError:
+    from governed_agents.shared_decision_guards.decision_client import (
+        aevaluate_decisions,
+        choice_question,
+        noul_question,
+        score_question,
+    )
+
+
 if not hasattr(A2AClientError, "status_code"):
     A2AClientError.status_code = None
 
@@ -68,17 +81,60 @@ AGENT_VERSION = "1.0.0"
 MODEL = os.getenv("ORCHESTRATOR_MODEL") or os.getenv("MODEL", "gemini-4-hydrogen")
 MODEL_LOCATION = os.getenv("MODEL_LOCATION", "global")
 
-CTI_RESEARCHER_URL = os.environ["CTI_RESEARCHER_URL"]
-THREAT_HUNTER_URL = os.environ["THREAT_HUNTER_URL"]
-DETECTION_ENGINEER_URL = os.environ["DETECTION_ENGINEER_URL"]
-TIER2_RESPONDER_URL = os.environ["TIER2_RESPONDER_URL"]
+
+def _is_truthy(value: str | None) -> bool:
+    return (value or "").strip().lower() in {"1", "true", "yes"}
+
+
+ENABLE_AGENT_REGISTRY_DISCOVERY = _is_truthy(
+    os.getenv("ENABLE_AGENT_REGISTRY_DISCOVERY")
+)
+AGENT_REGISTRY_PROJECT_ID = (
+    os.getenv("AGENT_REGISTRY_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT", "")
+).strip()
+AGENT_REGISTRY_LOCATION = (
+    os.getenv("AGENT_REGISTRY_LOCATION")
+    or os.getenv("REGION")
+    or os.getenv("GOOGLE_CLOUD_LOCATION", "us-central1")
+).strip()
+
+CTI_RESEARCHER_URL = os.getenv("CTI_RESEARCHER_URL", "").strip()
+THREAT_HUNTER_URL = os.getenv("THREAT_HUNTER_URL", "").strip()
+DETECTION_ENGINEER_URL = os.getenv("DETECTION_ENGINEER_URL", "").strip()
+TIER2_RESPONDER_URL = os.getenv("TIER2_RESPONDER_URL", "").strip()
 WIZARD_AGENT_CARD_URL = (
     os.getenv("WIZARD_AGENT_CARD_URL") or os.getenv("WIZARD_AGENT_URL") or ""
+).strip()
+
+CTI_RESEARCHER_AGENT_NAME = os.getenv("CTI_RESEARCHER_AGENT_NAME", "").strip()
+THREAT_HUNTER_AGENT_NAME = os.getenv("THREAT_HUNTER_AGENT_NAME", "").strip()
+DETECTION_ENGINEER_AGENT_NAME = os.getenv("DETECTION_ENGINEER_AGENT_NAME", "").strip()
+TIER2_RESPONDER_AGENT_NAME = os.getenv("TIER2_RESPONDER_AGENT_NAME", "").strip()
+WIZARD_AGENT_NAME = os.getenv("WIZARD_AGENT_NAME", "").strip()
+
+CTI_RESEARCHER_REGISTRY_DISPLAY_NAME = os.getenv(
+    "CTI_RESEARCHER_REGISTRY_DISPLAY_NAME", ""
+).strip()
+THREAT_HUNTER_REGISTRY_DISPLAY_NAME = os.getenv(
+    "THREAT_HUNTER_REGISTRY_DISPLAY_NAME", ""
+).strip()
+DETECTION_ENGINEER_REGISTRY_DISPLAY_NAME = os.getenv(
+    "DETECTION_ENGINEER_REGISTRY_DISPLAY_NAME", ""
+).strip()
+TIER2_RESPONDER_REGISTRY_DISPLAY_NAME = os.getenv(
+    "TIER2_RESPONDER_REGISTRY_DISPLAY_NAME", ""
+).strip()
+WIZARD_AGENT_REGISTRY_DISPLAY_NAME = os.getenv(
+    "WIZARD_AGENT_REGISTRY_DISPLAY_NAME", ""
 ).strip()
 
 A2A_TENANT = os.getenv("A2A_TENANT", "")
 _CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 _A2A_TIMEOUT_SECONDS = float(os.getenv("A2A_TIMEOUT_SECONDS", "600"))
+_NO_MTLS_GOOGLEAPIS_SUFFIXES = (
+    ".us.rep.googleapis.com",
+    ".eu.rep.googleapis.com",
+)
 
 MODEL_ARMOR_CONTROL = os.getenv("MODEL_ARMOR_CONTROL", "agw-secops-ma-content-authz")
 
@@ -154,21 +210,215 @@ def _peer_card(
     )
 
 
+@dataclass(frozen=True)
+class _PeerSpec:
+    """Static and Agent Registry discovery specification for a specialist peer."""
+
+    key: str
+    tool_name: str
+    tool_description: str
+    card_name: str
+    card_description: str
+    skills: list[AgentSkill]
+    agent_name: str
+    display_name: str
+    fallback_url: str
+
+
 _a2a_http_client = httpx.AsyncClient(
     auth=_GoogleBearerAuth(),
     timeout=httpx.Timeout(_A2A_TIMEOUT_SECONDS),
 )
 
-cti_researcher_peer = RemoteA2aAgent(
-    name="CTI_Researcher",
-    description=(
-        "Enriches file hashes, domains, IP addresses, and threat collections "
-        "using Google Threat Intelligence (VirusTotal v3)."
-    ),
-    agent_card=_peer_card(
-        name="cti_researcher_agent",
-        description="External GTI / VirusTotal v3 indicator enrichment specialist.",
-        url=CTI_RESEARCHER_URL,
+
+def _should_use_mtls() -> bool:
+    """Returns True only when both client certs are enabled and a cert source exists."""
+    from google.auth.transport import mtls
+
+    return bool(mtls.should_use_client_cert() and mtls.has_default_client_cert_source())
+
+
+def _build_a2a_http_client(use_mtls: bool) -> httpx.AsyncClient:
+    """Returns an A2A httpx client configured for plain TLS or workload mTLS."""
+    if not use_mtls:
+        return _a2a_http_client
+
+    from google.auth.transport import mtls
+
+    cert_bytes, key_bytes = mtls.default_client_cert_source()()
+    cert_path = ""
+    key_path = ""
+    try:
+        with (
+            tempfile.NamedTemporaryFile(delete=False) as cert_f,
+            tempfile.NamedTemporaryFile(delete=False) as key_f,
+        ):
+            cert_f.write(cert_bytes)
+            key_f.write(key_bytes)
+            cert_path, key_path = cert_f.name, key_f.name
+        ssl_ctx = ssl.create_default_context()
+        ssl_ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
+    finally:
+        for tmp_path in (cert_path, key_path):
+            if tmp_path and os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+    return httpx.AsyncClient(
+        auth=_GoogleBearerAuth(),
+        verify=ssl_ctx,
+        timeout=httpx.Timeout(_A2A_TIMEOUT_SECONDS),
+    )
+
+
+def _rewrite_mtls_url(url: str, use_mtls: bool) -> str:
+    """Rewrites regional *.googleapis.com URLs to *.mtls.googleapis.com only when enabled."""
+    cleaned = url.strip().rstrip("/")
+    if not use_mtls or not cleaned:
+        return cleaned
+    if ".googleapis.com" not in cleaned or ".mtls.googleapis.com" in cleaned:
+        return cleaned
+    if any(
+        cleaned.endswith(suffix) or f"{suffix}/" in cleaned
+        for suffix in _NO_MTLS_GOOGLEAPIS_SUFFIXES
+    ):
+        return cleaned
+    return cleaned.replace(".googleapis.com", ".mtls.googleapis.com", 1)
+
+
+def _extract_agent_real_url(agent_info: dict[str, Any], fallback_url: str = "") -> str:
+    """Extracts the live A2A endpoint URL from an Agent Registry response."""
+    card_content = agent_info.get("card", {}).get("content", {})
+    if isinstance(card_content, dict):
+        direct_url = card_content.get("url")
+        if isinstance(direct_url, str) and direct_url.strip():
+            return direct_url.strip()
+        for iface_key in ("supportedInterfaces", "supported_interfaces"):
+            ifaces = card_content.get(iface_key)
+            if isinstance(ifaces, list) and ifaces:
+                first = ifaces[0]
+                if isinstance(first, dict) and isinstance(first.get("url"), str):
+                    candidate = first["url"].strip()
+                    if candidate and not candidate.startswith("http://localhost"):
+                        return candidate
+
+    for proto in agent_info.get("protocols") or []:
+        if not isinstance(proto, dict):
+            continue
+        for iface in proto.get("interfaces") or []:
+            if isinstance(iface, dict) and isinstance(iface.get("url"), str):
+                candidate = iface["url"].strip()
+                if candidate and not candidate.startswith("http://localhost"):
+                    return candidate
+
+    return fallback_url.strip()
+
+
+def _patch_peer_agent_card(peer: RemoteA2aAgent, real_url: str) -> None:
+    """Replaces missing or localhost supported_interfaces[0].url on a resolved card."""
+    card = getattr(peer, "_agent_card", None) or getattr(peer, "agent_card", None)
+    if card is None or not real_url:
+        return
+    normalized = real_url.rstrip("/")
+    interfaces = getattr(card, "supported_interfaces", None)
+    if not interfaces:
+        iface = AgentInterface(
+            url=normalized,
+            protocol_binding=TransportProtocol.HTTP_JSON,
+            tenant=A2A_TENANT,
+            protocol_version=PROTOCOL_VERSION_CURRENT,
+        )
+        if hasattr(interfaces, "append"):
+            interfaces.append(iface)
+        else:
+            card.supported_interfaces = [iface]
+        return
+    first = interfaces[0]
+    current_url = getattr(first, "url", "") or ""
+    if not current_url or current_url.startswith("http://localhost"):
+        first.url = normalized
+    if not getattr(first, "protocol_binding", None):
+        first.protocol_binding = TransportProtocol.HTTP_JSON
+    if A2A_TENANT and not getattr(first, "tenant", None):
+        first.tenant = A2A_TENANT
+
+
+def _find_agent_name_by_display_name(registry: Any, display_name: str) -> str:
+    """Finds the newest Agent Registry resource name matching `display_name`."""
+    resp = registry.list_agents(filter_str=f'displayName="{display_name}"')
+    agents = [
+        a for a in (resp.get("agents") or []) if isinstance(a, dict) and a.get("name")
+    ]
+    exact = [a for a in agents if a.get("displayName") == display_name]
+    candidates = exact or agents
+    if not candidates:
+        raise LookupError(
+            f"AgentRegistry returned no agent matching displayName={display_name!r}"
+        )
+    newest = max(
+        candidates,
+        key=lambda a: str(a.get("updateTime") or a.get("createTime") or ""),
+    )
+    return str(newest["name"])
+
+
+def _build_static_peer(spec: _PeerSpec) -> RemoteA2aAgent | None:
+    """Builds a RemoteA2aAgent from a static URL fallback, or None if unset."""
+    if not spec.fallback_url:
+        return None
+    return RemoteA2aAgent(
+        name=spec.tool_name,
+        description=spec.tool_description,
+        agent_card=_peer_card(
+            name=spec.card_name,
+            description=spec.card_description,
+            url=spec.fallback_url,
+            skills=spec.skills,
+        ),
+        httpx_client=_a2a_http_client,
+    )
+
+
+def _resolve_peer_via_registry(
+    spec: _PeerSpec,
+    registry: Any,
+    httpx_client: httpx.AsyncClient,
+    use_mtls: bool,
+) -> RemoteA2aAgent:
+    """Resolves a specialist RemoteA2aAgent dynamically from Agent Registry."""
+    resolved_agent_name = spec.agent_name
+    if not resolved_agent_name:
+        if not spec.display_name:
+            raise ValueError(
+                f"Neither agent_name nor display_name configured for peer {spec.key!r}"
+            )
+        resolved_agent_name = _find_agent_name_by_display_name(
+            registry, spec.display_name
+        )
+
+    peer = registry.get_remote_a2a_agent(
+        agent_name=resolved_agent_name,
+        httpx_client=httpx_client,
+    )
+    agent_info = registry.get_agent_info(resolved_agent_name)
+    real_url = _extract_agent_real_url(agent_info, fallback_url=spec.fallback_url)
+    real_url = _rewrite_mtls_url(real_url, use_mtls)
+    _patch_peer_agent_card(peer, real_url)
+
+    # Keep orchestrator-facing tool name and description stable across registry cards.
+    peer.name = spec.tool_name
+    peer.description = spec.tool_description
+    return peer
+
+
+_CORE_PEER_SPECS: tuple[_PeerSpec, ...] = (
+    _PeerSpec(
+        key="cti_researcher",
+        tool_name="CTI_Researcher",
+        tool_description=(
+            "Enriches file hashes, domains, IP addresses, and threat collections "
+            "using Google Threat Intelligence (VirusTotal v3)."
+        ),
+        card_name="cti_researcher_agent",
+        card_description="External GTI / VirusTotal v3 indicator enrichment specialist.",
         skills=[
             AgentSkill(
                 id="enrich_ioc",
@@ -178,20 +428,19 @@ cti_researcher_peer = RemoteA2aAgent(
                 examples=["Look up GTI reputation for SHA256 or domain"],
             )
         ],
+        agent_name=CTI_RESEARCHER_AGENT_NAME,
+        display_name=CTI_RESEARCHER_REGISTRY_DISPLAY_NAME,
+        fallback_url=CTI_RESEARCHER_URL,
     ),
-    httpx_client=_a2a_http_client,
-)
-
-threat_hunter_peer = RemoteA2aAgent(
-    name="Threat_Hunter",
-    description=(
-        "Searches Chronicle SIEM UDM telemetry, lists security alerts, "
-        "summarizes entities, and forwards SIEM feed/rule requests."
-    ),
-    agent_card=_peer_card(
-        name="threat_hunter_agent",
-        description="Chronicle SIEM UDM threat hunting and alert triage specialist.",
-        url=THREAT_HUNTER_URL,
+    _PeerSpec(
+        key="threat_hunter",
+        tool_name="Threat_Hunter",
+        tool_description=(
+            "Searches Chronicle SIEM UDM telemetry, lists security alerts, "
+            "summarizes entities, and forwards SIEM feed/rule requests."
+        ),
+        card_name="threat_hunter_agent",
+        card_description="Chronicle SIEM UDM threat hunting and alert triage specialist.",
         skills=[
             AgentSkill(
                 id="udm_hunt",
@@ -201,20 +450,19 @@ threat_hunter_peer = RemoteA2aAgent(
                 examples=["List recent Chronicle security alerts or search UDM logs"],
             )
         ],
+        agent_name=THREAT_HUNTER_AGENT_NAME,
+        display_name=THREAT_HUNTER_REGISTRY_DISPLAY_NAME,
+        fallback_url=THREAT_HUNTER_URL,
     ),
-    httpx_client=_a2a_http_client,
-)
-
-detection_engineer_peer = RemoteA2aAgent(
-    name="Detection_Engineer",
-    description=(
-        "Authors, validates, and audits Chronicle SIEM YARA-L 2.0 UDM event "
-        "detection rules (distinct from file/payload YARA) and parser requests."
-    ),
-    agent_card=_peer_card(
-        name="detection_engineer_agent",
-        description="Chronicle SIEM YARA-L 2.0 detection engineering specialist.",
-        url=DETECTION_ENGINEER_URL,
+    _PeerSpec(
+        key="detection_engineer",
+        tool_name="Detection_Engineer",
+        tool_description=(
+            "Authors, validates, and audits Chronicle SIEM YARA-L 2.0 UDM event "
+            "detection rules (distinct from file/payload YARA) and parser requests."
+        ),
+        card_name="detection_engineer_agent",
+        card_description="Chronicle SIEM YARA-L 2.0 detection engineering specialist.",
         skills=[
             AgentSkill(
                 id="yaral2_validation",
@@ -224,21 +472,20 @@ detection_engineer_peer = RemoteA2aAgent(
                 examples=["Validate a YARA-L 2.0 UDM detection rule"],
             )
         ],
+        agent_name=DETECTION_ENGINEER_AGENT_NAME,
+        display_name=DETECTION_ENGINEER_REGISTRY_DISPLAY_NAME,
+        fallback_url=DETECTION_ENGINEER_URL,
     ),
-    httpx_client=_a2a_http_client,
-)
-
-tier2_responder_peer = RemoteA2aAgent(
-    name="Tier2_Responder",
-    description=(
-        "Executes endpoint host isolation (`isolate_endpoint_host`), account "
-        "disablement (`disable_compromised_account`), SIEM alert updates, and "
-        "containment reference-list updates."
-    ),
-    agent_card=_peer_card(
-        name="tier2_responder_agent",
-        description="Tier-2 Incident Responder for host/account containment and SIEM response.",
-        url=TIER2_RESPONDER_URL,
+    _PeerSpec(
+        key="tier2_responder",
+        tool_name="Tier2_Responder",
+        tool_description=(
+            "Executes endpoint host isolation (`isolate_endpoint_host`), account "
+            "disablement (`disable_compromised_account`), SIEM alert updates, and "
+            "containment reference-list updates."
+        ),
+        card_name="tier2_responder_agent",
+        card_description="Tier-2 Incident Responder for host/account containment and SIEM response.",
         skills=[
             AgentSkill(
                 id="containment",
@@ -248,43 +495,63 @@ tier2_responder_peer = RemoteA2aAgent(
                 examples=["Isolate host WKSTN-FIN-042 or DC-PROD-01"],
             )
         ],
+        agent_name=TIER2_RESPONDER_AGENT_NAME,
+        display_name=TIER2_RESPONDER_REGISTRY_DISPLAY_NAME,
+        fallback_url=TIER2_RESPONDER_URL,
     ),
-    httpx_client=_a2a_http_client,
 )
 
-wizard_agent_peer: RemoteA2aAgent | None = (
-    RemoteA2aAgent(
-        name="Wizard_Agent",
-        description=(
-            "Inspects cloud posture, Attack Paths, Toxic Combinations, IAM scope "
-            "exposure, vulnerabilities, AI-SPM findings, and least-privilege "
-            "Terraform remediations via Wiz Remote MCP (`wiz_discover`, read-only "
-            "`wiz_execute`)."
-        ),
-        agent_card=_peer_card(
-            name="wizard_agent",
-            description="Wiz Cloud Security Graph and Attack Path MCP specialist.",
-            url=WIZARD_AGENT_CARD_URL,
-            skills=[
-                AgentSkill(
-                    id="wiz_cloud_graph_and_attack_path",
-                    name="Wiz Cloud Graph, Attack Path, and AI-SPM analysis",
-                    description=(
-                        "Queries Wiz Remote MCP for Attack Paths, IAM privilege hops, "
-                        "CVEs, AI-SPM findings, and Terraform remediation guidance."
-                    ),
-                    tags=["wiz", "cloud-security", "attack-path", "ai-spm"],
-                    examples=[
-                        "Inspect Wiz Attack Path and Terraform remediation for DataBot"
-                    ],
-                )
-            ],
-        ),
-        httpx_client=_a2a_http_client,
-    )
-    if WIZARD_AGENT_CARD_URL
-    else None
+_WIZARD_PEER_SPEC = _PeerSpec(
+    key="wizard_agent",
+    tool_name="Wizard_Agent",
+    tool_description=(
+        "Inspects cloud posture, Attack Paths, Toxic Combinations, IAM scope "
+        "exposure, vulnerabilities, AI-SPM findings, and least-privilege "
+        "Terraform remediations via Wiz Remote MCP (`wiz_discover`, read-only "
+        "`wiz_execute`)."
+    ),
+    card_name="wizard_agent",
+    card_description="Wiz Cloud Security Graph and Attack Path MCP specialist.",
+    skills=[
+        AgentSkill(
+            id="wiz_cloud_graph_and_attack_path",
+            name="Wiz Cloud Graph, Attack Path, and AI-SPM analysis",
+            description=(
+                "Queries Wiz Remote MCP for Attack Paths, IAM privilege hops, "
+                "CVEs, AI-SPM findings, and Terraform remediation guidance."
+            ),
+            tags=["wiz", "cloud-security", "attack-path", "ai-spm"],
+            examples=["Inspect Wiz Attack Path and Terraform remediation for DataBot"],
+        )
+    ],
+    agent_name=WIZARD_AGENT_NAME,
+    display_name=WIZARD_AGENT_REGISTRY_DISPLAY_NAME,
+    fallback_url=WIZARD_AGENT_CARD_URL,
 )
+
+_WIZARD_ENABLED = any(
+    (
+        _WIZARD_PEER_SPEC.fallback_url,
+        _WIZARD_PEER_SPEC.agent_name,
+        _WIZARD_PEER_SPEC.display_name,
+    )
+)
+
+_ACTIVE_PEER_SPECS: tuple[_PeerSpec, ...] = _CORE_PEER_SPECS + (
+    (_WIZARD_PEER_SPEC,) if _WIZARD_ENABLED else ()
+)
+
+_STATIC_PEERS_BY_KEY: dict[str, RemoteA2aAgent | None] = {
+    spec.key: _build_static_peer(spec) for spec in _ACTIVE_PEER_SPECS
+}
+
+cti_researcher_peer: RemoteA2aAgent | None = _STATIC_PEERS_BY_KEY["cti_researcher"]
+threat_hunter_peer: RemoteA2aAgent | None = _STATIC_PEERS_BY_KEY["threat_hunter"]
+detection_engineer_peer: RemoteA2aAgent | None = _STATIC_PEERS_BY_KEY[
+    "detection_engineer"
+]
+tier2_responder_peer: RemoteA2aAgent | None = _STATIC_PEERS_BY_KEY["tier2_responder"]
+wizard_agent_peer: RemoteA2aAgent | None = _STATIC_PEERS_BY_KEY.get("wizard_agent")
 
 DESCRIPTION = (
     "Governed SOC Orchestrator that coordinates Cyber Threat Intelligence "
@@ -297,10 +564,10 @@ _WIZARD_BULLET = (
     "  * `Wizard_Agent` -- Wiz Cloud Security Graph, Attack Path visualization, "
     "Toxic Combinations, IAM/OAuth scope exposure, vulnerabilities, AI-SPM "
     "findings, and least-privilege Terraform remediation via Wiz Remote MCP.\n"
-    if wizard_agent_peer is not None
+    if _WIZARD_ENABLED
     else ""
 )
-_SPECIALIST_COUNT_WORD = "five" if wizard_agent_peer is not None else "four"
+_SPECIALIST_COUNT_WORD = "five" if _WIZARD_ENABLED else "four"
 
 INSTRUCTION = f"""\
 You are the Governed SOC Orchestrator for enterprise security operations. You
@@ -396,7 +663,7 @@ _PREFLIGHT_QUESTIONS: dict[str, dict[str, Any]] = {
                 "AI-SPM findings, or Terraform remediation in Wiz?"
             )
         }
-        if wizard_agent_peer is not None
+        if _WIZARD_ENABLED
         else {}
     ),
     "workflow_mode": choice_question(
@@ -425,7 +692,7 @@ _SPECIALIST_ROUTING_LABELS = (
     ("needs_threat_hunt", "Threat_Hunter"),
     ("needs_detection_eng", "Detection_Engineer"),
     ("needs_tier2_response", "Tier2_Responder"),
-) + ((("needs_wiz_cloud", "Wizard_Agent"),) if wizard_agent_peer is not None else ())
+) + ((("needs_wiz_cloud", "Wizard_Agent"),) if _WIZARD_ENABLED else ())
 
 
 def _extract_latest_user_prompt(llm_request: LlmRequest) -> str | None:
@@ -543,23 +810,105 @@ async def _preflight_before_model_callback(
     return None
 
 
-orchestrator_peers: list[RemoteA2aAgent] = [
-    cti_researcher_peer,
-    threat_hunter_peer,
-    detection_engineer_peer,
-    tier2_responder_peer,
-]
-if wizard_agent_peer is not None:
-    orchestrator_peers.append(wizard_agent_peer)
+def _infer_registry_scope(specs: tuple[_PeerSpec, ...]) -> tuple[str, str]:
+    project_id = AGENT_REGISTRY_PROJECT_ID
+    location = AGENT_REGISTRY_LOCATION
+    for spec in specs:
+        if spec.agent_name.startswith("projects/"):
+            parts = spec.agent_name.split("/")
+            if len(parts) >= 4 and parts[0] == "projects" and parts[2] == "locations":
+                project_id = project_id or parts[1]
+                if not os.getenv("AGENT_REGISTRY_LOCATION"):
+                    location = parts[3]
+                break
+    return project_id, location
 
-orchestrator_llm = LlmAgent(
-    name=APP_NAME,
-    model=Gemini(model=MODEL, client_kwargs={"location": MODEL_LOCATION}),
-    description=DESCRIPTION,
-    instruction=INSTRUCTION,
-    before_model_callback=_preflight_before_model_callback,
-    tools=[AgentTool(agent=peer) for peer in orchestrator_peers],
-)
+
+def _static_orchestrator_peers() -> list[RemoteA2aAgent]:
+    return [
+        peer
+        for spec in _ACTIVE_PEER_SPECS
+        if (peer := _STATIC_PEERS_BY_KEY.get(spec.key)) is not None
+    ]
+
+
+def _has_registry_targets() -> bool:
+    return ENABLE_AGENT_REGISTRY_DISCOVERY or any(
+        bool(spec.agent_name) for spec in _ACTIVE_PEER_SPECS
+    )
+
+
+def _resolve_orchestrator_peers() -> list[RemoteA2aAgent]:
+    """Resolves A2A specialist peers lazily via Agent Registry or static URLs."""
+    if not _has_registry_targets():
+        return _static_orchestrator_peers()
+
+    from google.adk.integrations.agent_registry import AgentRegistry
+
+    project_id, location = _infer_registry_scope(_ACTIVE_PEER_SPECS)
+    if not project_id:
+        logger.warning(
+            "Agent Registry discovery enabled without AGENT_REGISTRY_PROJECT_ID; "
+            "falling back to static peer URLs."
+        )
+        return _static_orchestrator_peers()
+
+    try:
+        use_mtls = _should_use_mtls()
+        httpx_client = _build_a2a_http_client(use_mtls)
+        registry = AgentRegistry(project_id=project_id, location=location)
+    except Exception as exc:  # noqa: BLE001
+        static_peers = _static_orchestrator_peers()
+        if len(static_peers) == len(_ACTIVE_PEER_SPECS):
+            logger.warning(
+                "Agent Registry client initialization failed (%s); falling back to static URLs.",
+                exc,
+            )
+            return static_peers
+        raise
+
+    resolved: list[RemoteA2aAgent] = []
+    for spec in _ACTIVE_PEER_SPECS:
+        wants_registry = bool(spec.agent_name) or (
+            ENABLE_AGENT_REGISTRY_DISCOVERY and bool(spec.display_name)
+        )
+        if wants_registry:
+            try:
+                resolved.append(
+                    _resolve_peer_via_registry(spec, registry, httpx_client, use_mtls)
+                )
+                continue
+            except Exception as exc:  # noqa: BLE001
+                static_peer = _STATIC_PEERS_BY_KEY.get(spec.key)
+                if static_peer is not None:
+                    logger.warning(
+                        "Agent Registry lookup failed for %s (%s); falling back to static URL %s.",
+                        spec.tool_name,
+                        exc,
+                        spec.fallback_url,
+                    )
+                    resolved.append(static_peer)
+                    continue
+                raise
+        static_peer = _STATIC_PEERS_BY_KEY.get(spec.key)
+        if static_peer is not None:
+            resolved.append(static_peer)
+    return resolved
+
+
+def _build_orchestrator_llm(peers: list[RemoteA2aAgent]) -> LlmAgent:
+    return LlmAgent(
+        name=APP_NAME,
+        model=Gemini(model=MODEL, client_kwargs={"location": MODEL_LOCATION}),
+        description=DESCRIPTION,
+        instruction=INSTRUCTION,
+        before_model_callback=_preflight_before_model_callback,
+        tools=[AgentTool(agent=peer) for peer in peers],
+    )
+
+
+orchestrator_peers: list[RemoteA2aAgent] = _static_orchestrator_peers()
+orchestrator_llm = _build_orchestrator_llm(orchestrator_peers)
 
 
 _runner: Runner | None = None
@@ -567,9 +916,12 @@ _runner_lock = threading.Lock()
 
 
 def _get_runner() -> Runner:
-    global _runner
+    global _runner, orchestrator_peers, orchestrator_llm
     with _runner_lock:
         if _runner is None:
+            if _has_registry_targets():
+                orchestrator_peers = _resolve_orchestrator_peers()
+                orchestrator_llm = _build_orchestrator_llm(orchestrator_peers)
             # Defined below with the banner helpers; resolved at first call.
             _runner = _GovernedRunner(
                 app_name=APP_NAME,
