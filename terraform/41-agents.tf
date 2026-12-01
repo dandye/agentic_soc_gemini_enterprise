@@ -125,6 +125,21 @@ locals {
   gemini_decision_env = local.gemini_auth_provider_enabled ? {
     GEMINI_AUTH_PROVIDER = local.gemini_auth_provider_name
   } : {}
+
+  dynamic_registry_env = var.enable_dynamic_agent_registry_discovery ? merge(
+    {
+      ENABLE_AGENT_REGISTRY_DISCOVERY          = "true"
+      AGENT_REGISTRY_PROJECT_ID                = var.project_id
+      AGENT_REGISTRY_LOCATION                  = var.region
+      CTI_RESEARCHER_REGISTRY_DISPLAY_NAME     = local.agent_card_names["cti_researcher"]
+      THREAT_HUNTER_REGISTRY_DISPLAY_NAME      = local.agent_card_names["threat_hunter"]
+      DETECTION_ENGINEER_REGISTRY_DISPLAY_NAME = local.agent_card_names["detection_engineer"]
+      TIER2_RESPONDER_REGISTRY_DISPLAY_NAME    = local.agent_card_names["tier2_responder"]
+    },
+    var.enable_wiz_mcp ? {
+      WIZARD_AGENT_REGISTRY_DISPLAY_NAME = local.agent_card_names["wizard_agent"]
+    } : {},
+  ) : {}
 }
 
 # 1. CTI Researcher — external GTI / VirusTotal v3 REST enrichment only.
@@ -723,6 +738,14 @@ resource "google_vertex_ai_reasoning_engine" "soc_orchestrator" {
         }
       }
 
+      dynamic "env" {
+        for_each = local.dynamic_registry_env
+        content {
+          name  = env.key
+          value = env.value
+        }
+      }
+
       min_instances = var.min_instances
       max_instances = var.max_instances
 
@@ -749,6 +772,7 @@ resource "google_vertex_ai_reasoning_engine" "soc_orchestrator" {
     google_network_security_authz_policy.request_authz,
     google_iam_project_access_policy.google_apis,
     google_iam_projects_policy_binding.google_apis,
+    google_project_iam_member.agent_workload_registry_viewer,
   ]
 }
 

@@ -687,14 +687,49 @@ credentials. It prints `ALL GREEN: <n> harnesses, <m> checks` or
 `terraform -chdir=terraform fmt -check -recursive`.
 
 The Python unit tests cover the five agents' tools, the orchestrator's policy
-banners, and agent card generation:
+banners, dynamic `AgentRegistry` A2A discovery, the private Cloud Run MCP OIDC
+helper, ADK eval suite validation, agent card generation, and unified decision
+packaging:
 
 ```bash
-.venv/bin/python -m pytest -o addopts="" tests/test_governed_agents.py
+.venv/bin/python -m pytest -o addopts="" tests/test_governed_agents.py tests/test_governed_agents_patterns.py tests/test_wiz_mcp.py tests/test_unified_decision_client_and_packaging.py
+```
+
+### Dynamic Agent Registry Discovery, Cloud Run MCP Auth, and Delegation Evals
+
+- **Dynamic `AgentRegistry` A2A discovery**: Set
+  `enable_dynamic_agent_registry_discovery = true` (default) in Terraform to
+  inject `ENABLE_AGENT_REGISTRY_DISCOVERY=true`, `AGENT_REGISTRY_PROJECT_ID`,
+  `AGENT_REGISTRY_LOCATION`, and `*_REGISTRY_DISPLAY_NAME` into
+  `soc_orchestrator` alongside fallback `*_URL` values. Peer resolution is
+  deferred until `_get_runner()` runs on first request, supports explicit
+  `*_AGENT_NAME` overrides or `displayName` lookup, repairs `localhost` or
+  missing `supported_interfaces[0].url` entries, and honors
+  `GOOGLE_API_USE_CLIENT_CERTIFICATE=false`.
+- **Private Cloud Run (`*.run.app`) MCP auth helper**:
+  `governed_agents/shared_decision_guards/cloud_run_mcp_auth.py` wraps
+  `fetch_unbound_oidc_token` (`bind_id_token=False` with local user-ADC
+  `id_token` support), `make_cloud_run_mcp_header_provider`, and
+  `build_registry_cloud_run_mcp_toolset` for downstream private Cloud Run MCP
+  servers discovered via `AgentRegistry`.
+- **ADK delegation rubric evaluation (`just governance-eval`)**:
+  `governed_agents/evals/` provides `test_config.json`
+  (`rubric_based_tool_use_quality_v1` + `response_match_score`),
+  `soc_orchestrator.evalset.json` (five synthetic RFC 5737 SOC cases spanning
+  CTI, Chronicle SIEM UDM hunting, YARA-L 2.0 rule validation, Tier-2
+  containment, and hunt-before-isolate orchestration), and
+  `soc_orchestrator_eval/` (`BaseAgent` wrapper supporting `GOVERNED_EVAL_MODE=stub`
+  or `live`). Live judge execution requires ADK eval extras:
+
+```bash
+pip install "google-adk[eval]==2.13.0"
+just governance-eval            # stub tool mode (default)
+just governance-eval live       # live Agent Registry + A2A specialists
 ```
 
 `.github/workflows/governance-ci.yml` runs all three on pull requests and pushes
-to `main` that touch `governed_agents/`, `scripts/governance/`, `terraform/`, or
-`tests/test_governed_agents.py`: a shell job (shellcheck plus `run_all.sh`), a
-pytest job, and a Terraform job that packages the agents, generates cards, and
-runs `fmt -check` and `validate`.
+to `main` that touch `governed_agents/`, `scripts/governance/`, `terraform/`,
+`tests/test_governed_agents.py`, `tests/test_governed_agents_patterns.py`,
+`tests/test_wiz_mcp.py`, or `tests/test_unified_decision_client_and_packaging.py`:
+a shell job (shellcheck plus `run_all.sh`), a pytest job, and a Terraform job
+that packages the agents, generates cards, and runs `fmt -check` and `validate`.

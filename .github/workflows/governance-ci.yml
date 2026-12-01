@@ -8,7 +8,9 @@ on:
       - 'scripts/governance/**'
       - 'terraform/**'
       - 'tests/test_governed_agents.py'
+      - 'tests/test_governed_agents_patterns.py'
       - 'tests/test_wiz_mcp.py'
+      - 'tests/test_unified_decision_client_and_packaging.py'
       - '.github/workflows/governance-ci.yml'
   push:
     branches:
@@ -18,7 +20,9 @@ on:
       - 'scripts/governance/**'
       - 'terraform/**'
       - 'tests/test_governed_agents.py'
+      - 'tests/test_governed_agents_patterns.py'
       - 'tests/test_wiz_mcp.py'
+      - 'tests/test_unified_decision_client_and_packaging.py'
 
 permissions:
   contents: read
@@ -70,7 +74,7 @@ jobs:
           GOOGLE_CLOUD_LOCATION: us-central1
           GOOGLE_GENAI_USE_VERTEXAI: 'TRUE'
         run: |
-          python -m pytest -o addopts="" tests/test_governed_agents.py tests/test_wiz_mcp.py
+          python -m pytest -o addopts="" tests/test_governed_agents.py tests/test_governed_agents_patterns.py tests/test_wiz_mcp.py tests/test_unified_decision_client_and_packaging.py
 
   terraform:
     name: Terraform fmt and validate

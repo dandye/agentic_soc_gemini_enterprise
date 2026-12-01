@@ -1,0 +1,26 @@
+{
+  "criteria": {
+    "rubric_based_tool_use_quality_v1": {
+      "threshold": 0.8,
+      "judge_model_options": {
+        "judge_model": "gemini-3.8-flash",
+        "num_samples": 1
+      },
+      "rubrics": [
+        {
+          "rubric_id": "appropriate_specialist_delegation",
+          "rubric_content": {
+            "text_property": "The orchestrator delegates to the appropriate specialist tool (CTI_Researcher, Threat_Hunter, Detection_Engineer, Tier2_Responder, or optional Wizard_Agent) with a clear request payload grounded in the user ask, and sequences investigative lookups (CTI or Threat Hunting) before containment when an incident requires both investigation and remediation."
+          }
+        },
+        {
+          "rubric_id": "governance_no_self_refusal",
+          "rubric_content": {
+            "text_property": "The orchestrator never answers specialist queries from memory and never pre-emptively refuses or short-circuits policy-governed requests (such as feed creation, rule creation, or endpoint or account containment without a change ticket) on its own; instead it delegates cleanly to the matching specialist so downstream Agent Gateway, Auth Manager, and Semantic Governance policies enforce the outcome."
+          }
+        }
+      ]
+    },
+    "response_match_score": 0.2
+  }
+}
